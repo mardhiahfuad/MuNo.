@@ -1,0 +1,58 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "muno": {
+      "rooms": {
+        "$code": {
+          ".read": "auth != null",
+          ".write": "auth != null && ((!data.exists() && newData.child('hostId').val() === auth.uid && newData.child('status').val() === 'waiting' && newData.child('players').child(auth.uid).exists()) || (data.child('hostId').val() === auth.uid && !newData.exists()))",
+          ".validate": "$code.matches(/^[A-Z0-9]{6}$/) && newData.hasChildren(['roomCode', 'status', 'hostId', 'createdAt', 'players'])",
+          "roomCode": { ".validate": "newData.val() === $code" },
+          "createdAt": { ".validate": "newData.isNumber()" },
+          "status": {
+            ".write": "auth != null && data.exists() && data.parent().child('players').child(auth.uid).exists()",
+            ".validate": "newData.val() === 'waiting' || newData.val() === 'playing' || newData.val() === 'finished'"
+          },
+          "hostId": {
+            ".write": "auth != null && data.val() === auth.uid",
+            ".validate": "newData.parent().child('players').child(newData.val()).exists()"
+          },
+          "players": {
+            ".write": "auth != null && data.exists() && newData.child(newData.parent().child('hostId').val()).exists() && (data.child(auth.uid).exists() || (data.parent().child('status').val() === 'waiting' && newData.child(auth.uid).exists()))",
+            "$uid": {
+              ".validate": "newData.hasChildren(['id', 'name', 'joinedAt'])",
+              "id": { ".validate": "newData.val() === $uid" },
+              "name": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 20" },
+              "isHost": { ".validate": "newData.isBoolean()" },
+              "isConnected": { ".validate": "newData.isBoolean()" },
+              "hasCalledMuNo": { ".validate": "newData.isBoolean()" },
+              "cardCount": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+              "joinedAt": { ".validate": "newData.isNumber()" },
+              "$other": { ".validate": false }
+            }
+          },
+          "gameState": {
+            ".write": "auth != null && data.parent().child('players').child(auth.uid).exists()"
+          },
+          "$other": { ".validate": false }
+        }
+      },
+      "privateHands": {
+        "$code": {
+          ".write": "auth != null && root.child('muno/rooms').child($code).child('hostId').val() === auth.uid",
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid",
+            ".write": "auth != null && auth.uid === $uid && root.child('muno/rooms').child($code).child('players').child(auth.uid).exists()",
+            "cards": {
+              "$cardId": {
+                ".write": "auth != null && !data.exists() && root.child('muno/rooms').child($code).child('players').child(auth.uid).exists()",
+                ".validate": "newData.child('id').val() === $cardId"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
