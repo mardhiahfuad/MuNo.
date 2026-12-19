@@ -67,6 +67,19 @@ function getMyPlayerId() {
 
 // ---------- Helpers ----------
 
+// The room this tab is in. Set by createRoom and joinRoom.
+let currentRoomCode = null;
+
+// Device clocks can be wrong, so timers use Firebase's clock instead.
+let serverTimeOffset = 0;
+db.ref(".info/serverTimeOffset").on("value", (snapshot) => {
+  serverTimeOffset = snapshot.val() || 0;
+});
+
+function serverNow() {
+  return Date.now() + serverTimeOffset;
+}
+
 function roomRef(roomCode) {
   return db.ref("muno/rooms/" + roomCode);
 }
@@ -134,6 +147,10 @@ let stopPresence = null;
 // Keeps isConnected correct, even if the tab closes or the internet drops.
 function startPresence(roomCode, playerId) {
   if (stopPresence) stopPresence();
+  currentRoomCode = roomCode;
+  // Pages that load questions.js also keep challenge timers running.
+  const stopWatching =
+    typeof watchChallenges === "function" ? watchChallenges(roomCode, playerId) : null;
   const connectedRef = db.ref(".info/connected");
   const flagRef = roomRef(roomCode).child("players/" + playerId + "/isConnected");
   const onChange = (snapshot) => {
@@ -145,7 +162,9 @@ function startPresence(roomCode, playerId) {
   connectedRef.on("value", onChange);
   stopPresence = () => {
     connectedRef.off("value", onChange);
+    if (stopWatching) stopWatching();
     stopPresence = null;
+    currentRoomCode = null;
     return flagRef.onDisconnect().cancel();
   };
 }
