@@ -290,3 +290,190 @@ async function subscribeToGameState(roomCode, callback) {
     return fail(err);
   }
 }
+
+// ---------- Starting a game ----------
+
+const CARDS_PER_PLAYER = 7;
+
+// Member 2's functions may return plain data or { success, data, error }.
+function unwrap(result) {
+  if (!result || typeof result.success !== "boolean") return result;
+  if (!result.success) throw new Error(result.error);
+  return result.data;
+}
+
+// Cards are stored by id, so one card can be added or removed on its own.
+function cardsById(cards) {
+  const map = {};
+  cards.forEach((card) => { map[card.id] = card; });
+  return map;
+}
+
+// Host only. Deals the cards and starts. Also used for Play Again.
+// Needs createDeck, shuffleDeck and dealCards from js/cards.js (Member 2).
+// Players who are offline when the game starts are removed from the room.
+async function startGame(roomCode) {
+  roomCode = cleanRoomCode(roomCode);
+  if (!isRoomCode(roomCode)) return fail("Room not found");
+  try {
+    const myId = await signIn();
+    const room = (await roomRef(roomCode).get()).val();
+    if (!room) return fail("Room not found");
+    if (room.hostId !== myId) return fail("Only the host can start the game");
+    if (room.status === "playing") return fail("Game has already started");
+
+    const everyone = toGameState(room).players;
+    const players = everyone.filter((p) => p.isConnected);
+    if (players.length < 2) return fail("At least 2 players are needed");
+
+    const deck = unwrap(createDeck());
+    const shuffled = unwrap(shuffleDeck(deck)) || deck;
+    const dealt = unwrap(dealCards(shuffled, players, CARDS_PER_PLAYER));
+    const drawPile = dealt.drawPile.slice();
+    const allCards = drawPile.slice();
+    for (const player of players) {
+      const hand = dealt.hands[player.id];
+      if (!hand || hand.length !== CARDS_PER_PLAYER) return fail("dealCards did not give every player 7 cards");
+      allCards.push(...hand);
+    }
+    if (new Set(allCards.map((c) => c.id)).size !== allCards.length) return fail("Two cards have the same id");
+
+    // Start on a number card, so no effect is needed before the first turn.
+    const firstIndex = drawPile.findIndex((c) => c.type === "number");
+    if (firstIndex === -1) return fail("No number card to start with");
+    const firstCard = drawPile.splice(firstIndex, 1)[0];
+
+    const roomPath = "rooms/" + roomCode + "/";
+    const hands = {};
+    const updates = {};
+    everyone.forEach((p) => {
+      if (!p.isConnected) updates[roomPath + "players/" + p.id] = null;
+    });
+    players.forEach((p) => {
+      hands[p.id] = { cards: cardsById(dealt.hands[p.id]) };
+      updates[roomPath + "players/" + p.id + "/cardCount"] = CARDS_PER_PLAYER;
+      updates[roomPath + "players/" + p.id + "/hasCalledMuNo"] = false;
+    });
+    updates["privateHands/" + roomCode] = hands;
+    updates[roomPath + "status"] = "playing";
+    updates[roomPath + "gameState"] = {
+      currentPlayerIndex: Math.floor(Math.random() * players.length),
+      direction: 1,
+      activeColor: firstCard.color,
+      discardPile: [firstCard],
+      drawPile: drawPile,
+      updatedAt: firebase.database.ServerValue.TIMESTAMP
+    };
+    await db.ref("muno").update(updates); // all of it is saved, or none of it
+    return ok({ roomCode: roomCode });
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+// ---------- Syncing the game ----------
+
+const GAME_FIELDS = [
+  "currentPlayerIndex", "direction", "activeColor", "discardPile",
+  "drawPile", "currentChallenge", "winner", "lastAction"
+];
+const READ_ONLY_FIELDS = ["roomCode", "createdAt", "updatedAt"];
+
+// Saves a move for everyone. updates can be a few fields or a whole gameState.
+// handChanges moves cards in the same save, and fixes cardCount by itself:
+//
+//   updateGameState(code, { discardPile, activeColor, currentPlayerIndex }, {
+//     [myId]:     { remove: ["card005"] },     // I played this card
+//     [targetId]: { add: [cardA, cardB] }      // UJIAN: they draw 2
+//   });
+//
+// You may add cards to anyone, but only remove cards from your own hand.
+async function updateGameState(roomCode, updates, handChanges = {}) {
+  roomCode = cleanRoomCode(roomCode);
+  if (!isRoomCode(roomCode)) return fail("Room not found");
+  try {
+    await signIn();
+    const roomPath = "rooms/" + roomCode + "/";
+    const changes = {};
+
+    for (const [field, value] of Object.entries(updates || {})) {
+      if (READ_ONLY_FIELDS.includes(field)) continue;
+      if (field === "status") {
+        changes[roomPath + "status"] = value;
+      } else if (field === "players") {
+        // Names, host and online status belong to the lobby functions.
+        for (const player of value) {
+          const path = roomPath + "players/" + player.id + "/";
+          changes[path + "hasCalledMuNo"] = Boolean(player.hasCalledMuNo);
+          if (!handChanges[player.id]) changes[path + "cardCount"] = player.cardCount;
+        }
+      } else if (GAME_FIELDS.includes(field)) {
+        changes[roomPath + "gameState/" + field] = value;
+      } else {
+        return fail("Unknown game state field: " + field);
+      }
+    }
+
+    for (const [playerId, change] of Object.entries(handChanges)) {
+      const added = change.add || [];
+      const removed = change.remove || [];
+      const handPath = "privateHands/" + roomCode + "/" + playerId + "/cards/";
+      removed.forEach((cardId) => { changes[handPath + cardId] = null; });
+      added.forEach((card) => { changes[handPath + card.id] = card; });
+      changes[roomPath + "players/" + playerId + "/cardCount"] =
+        firebase.database.ServerValue.increment(added.length - removed.length);
+    }
+
+    changes[roomPath + "gameState/updatedAt"] = firebase.database.ServerValue.TIMESTAMP;
+    await db.ref("muno").update(changes);
+    return ok({ roomCode: roomCode });
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+// Replaces your whole hand. During play, prefer handChanges above: it cannot
+// lose cards that another player gives you at the same moment.
+async function updatePlayerHand(roomCode, playerId, cards) {
+  roomCode = cleanRoomCode(roomCode);
+  if (!isRoomCode(roomCode)) return fail("Room not found");
+  try {
+    if (playerId !== (await signIn())) return fail("Not authorised to access this hand");
+    await db.ref("muno").update({
+      ["privateHands/" + roomCode + "/" + playerId + "/cards"]: cardsById(cards),
+      ["rooms/" + roomCode + "/players/" + playerId + "/cardCount"]: cards.length
+    });
+    return ok({ cardCount: cards.length });
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+// Only needed if cardCount must be corrected by hand.
+async function updatePlayerCardCount(roomCode, playerId, cardCount) {
+  roomCode = cleanRoomCode(roomCode);
+  if (!isRoomCode(roomCode)) return fail("Room not found");
+  try {
+    await signIn();
+    await roomRef(roomCode).child("players/" + playerId + "/cardCount").set(cardCount);
+    return ok({ cardCount: cardCount });
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+// Calls callback(cards) with YOUR cards now and after every change.
+// data = a function that stops listening.
+async function subscribeToPlayerHand(roomCode, callback) {
+  roomCode = cleanRoomCode(roomCode);
+  if (!isRoomCode(roomCode)) return fail("Room not found");
+  try {
+    const myId = await signIn();
+    const ref = db.ref("muno/privateHands/" + roomCode + "/" + myId + "/cards");
+    const onChange = (snapshot) => callback(Object.values(snapshot.val() || {}));
+    ref.on("value", onChange, (err) => console.error("MuNo hand sync stopped:", err.message));
+    return ok(() => ref.off("value", onChange));
+  } catch (err) {
+    return fail(err);
+  }
+}
