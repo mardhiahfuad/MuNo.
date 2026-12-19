@@ -26,11 +26,11 @@ const firebaseApp = firebase.initializeApp(firebaseConfig);
 const auth = firebaseApp.auth();
 const db = firebaseApp.database();
 
-function ok(data) {
+function okResult(data) {
   return { success: true, data: data, error: null };
 }
 
-function fail(error) {
+function failResult(error) {
   const message = typeof error === "string" ? error : error.message;
   return { success: false, data: null, error: message };
 }
@@ -118,6 +118,13 @@ function newPlayer(id, name, isHost) {
 
 // Firebase stores players as an object and drops empty lists and nulls.
 // This turns a stored room back into the gameState the team agreed on.
+// Extra fields: drawnCardId and muNoWindow belong to Member 2's rules, and
+// moveNumber goes up by one with every move (see js/multiplayer.js).
+function toCards(stored) {
+  // Firebase drops color: null from Wild cards, so put it back.
+  return Object.values(stored || {}).map((card) => ({ color: null, ...card }));
+}
+
 function toGameState(room) {
   const game = room.gameState || {};
   const players = Object.values(room.players || {}).sort(
@@ -130,11 +137,14 @@ function toGameState(room) {
     currentPlayerIndex: game.currentPlayerIndex || 0,
     direction: game.direction || 1,
     activeColor: game.activeColor || "green",
-    discardPile: Object.values(game.discardPile || {}),
-    drawPile: Object.values(game.drawPile || {}),
+    discardPile: toCards(game.discardPile),
+    drawPile: toCards(game.drawPile),
     currentChallenge: game.currentChallenge || null,
     winner: game.winner || null,
     lastAction: game.lastAction || null,
+    drawnCardId: game.drawnCardId || null,
+    muNoWindow: game.muNoWindow || null,
+    moveNumber: game.moveNumber || 0,
     createdAt: room.createdAt,
     updatedAt: game.updatedAt || room.createdAt
   };
@@ -174,7 +184,7 @@ function startPresence(roomCode, playerId) {
 // Creates a room with you as host. data = { roomCode, playerId }
 async function createRoom(playerName) {
   const name = cleanName(playerName);
-  if (!name) return fail("Please enter your name");
+  if (!name) return failResult("Please enter your name");
   try {
     const playerId = await signIn();
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -188,11 +198,11 @@ async function createRoom(playerName) {
         players: { [playerId]: newPlayer(playerId, name, true) }
       });
       startPresence(roomCode, playerId);
-      return ok({ roomCode: roomCode, playerId: playerId });
+      return okResult({ roomCode: roomCode, playerId: playerId });
     }
-    return fail("Could not create a room, please try again");
+    return failResult("Could not create a room, please try again");
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -201,17 +211,17 @@ async function createRoom(playerName) {
 async function joinRoom(roomCode, playerName) {
   roomCode = cleanRoomCode(roomCode);
   const name = cleanName(playerName);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     const playerId = await signIn();
     const room = (await roomRef(roomCode).get()).val();
-    if (!room) return fail("Room not found");
+    if (!room) return failResult("Room not found");
 
     const alreadyIn = room.players && room.players[playerId];
     if (!alreadyIn) {
-      if (!name) return fail("Please enter your name");
-      if (room.status !== "waiting") return fail("Game has already started");
-      if (Object.keys(room.players || {}).length >= MAX_PLAYERS) return fail("Room is full");
+      if (!name) return failResult("Please enter your name");
+      if (room.status !== "waiting") return failResult("Game has already started");
+      if (Object.keys(room.players || {}).length >= MAX_PLAYERS) return failResult("Room is full");
 
       // A transaction stops two people from taking the last seat together.
       const result = await roomRef(roomCode).child("players").transaction((players) => {
@@ -220,13 +230,13 @@ async function joinRoom(roomCode, playerName) {
         players[playerId] = newPlayer(playerId, name, false);
         return players;
       });
-      if (!result.committed) return fail("Room is full");
-      if (!result.snapshot.exists()) return fail("Room not found");
+      if (!result.committed) return failResult("Room is full");
+      if (!result.snapshot.exists()) return failResult("Room not found");
     }
     startPresence(roomCode, playerId);
-    return ok({ roomCode: roomCode, playerId: playerId });
+    return okResult({ roomCode: roomCode, playerId: playerId });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -235,7 +245,7 @@ async function joinRoom(roomCode, playerName) {
 // removing you would change everyone's turn order.
 async function leaveRoom(roomCode, playerId) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   // If two players leave together, our copy of the room can be slightly old
   // and Firebase refuses the change. Read the room again and retry.
   let result;
@@ -250,8 +260,8 @@ async function tryLeaveRoom(roomCode, playerId) {
   try {
     await signIn();
     const room = (await roomRef(roomCode).get()).val();
-    if (!room) return fail("Room not found");
-    if (!room.players || !room.players[playerId]) return fail("Player not found");
+    if (!room) return failResult("Room not found");
+    if (!room.players || !room.players[playerId]) return failResult("Player not found");
     if (stopPresence) await stopPresence();
 
     const others = toGameState(room).players.filter((p) => p.id !== playerId);
@@ -270,9 +280,9 @@ async function tryLeaveRoom(roomCode, playerId) {
       }
     }
     await db.ref("muno").update(updates);
-    return ok({ roomCode: roomCode });
+    return okResult({ roomCode: roomCode });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -281,13 +291,13 @@ async function tryLeaveRoom(roomCode, playerId) {
 // Reads the room once. data = gameState
 async function getGameState(roomCode) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     await signIn();
     const room = (await roomRef(roomCode).get()).val();
-    return room ? ok(toGameState(room)) : fail("Room not found");
+    return room ? okResult(toGameState(room)) : failResult("Room not found");
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -296,7 +306,7 @@ async function getGameState(roomCode) {
 // data = a function that stops listening.
 async function subscribeToGameState(roomCode, callback) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     await signIn();
     const ref = roomRef(roomCode);
@@ -304,15 +314,15 @@ async function subscribeToGameState(roomCode, callback) {
       callback(snapshot.exists() ? toGameState(snapshot.val()) : null);
     };
     ref.on("value", onChange, (err) => console.error("MuNo sync stopped:", err.message));
-    return ok(() => ref.off("value", onChange));
+    return okResult(() => ref.off("value", onChange));
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
 // ---------- Starting a game ----------
 
-const CARDS_PER_PLAYER = 7;
+const STARTING_CARDS = 7;
 
 // Member 2's functions may return plain data or { success, data, error }.
 function unwrap(result) {
@@ -333,33 +343,33 @@ function cardsById(cards) {
 // Players who are offline when the game starts are removed from the room.
 async function startGame(roomCode) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     const myId = await signIn();
     const room = (await roomRef(roomCode).get()).val();
-    if (!room) return fail("Room not found");
-    if (room.hostId !== myId) return fail("Only the host can start the game");
-    if (room.status === "playing") return fail("Game has already started");
+    if (!room) return failResult("Room not found");
+    if (room.hostId !== myId) return failResult("Only the host can start the game");
+    if (room.status === "playing") return failResult("Game has already started");
 
     const everyone = toGameState(room).players;
     const players = everyone.filter((p) => p.isConnected);
-    if (players.length < 2) return fail("At least 2 players are needed");
+    if (players.length < 2) return failResult("At least 2 players are needed");
 
     const deck = unwrap(createDeck());
     const shuffled = unwrap(shuffleDeck(deck)) || deck;
-    const dealt = unwrap(dealCards(shuffled, players, CARDS_PER_PLAYER));
+    const dealt = unwrap(dealCards(shuffled, players, STARTING_CARDS));
     const drawPile = dealt.drawPile.slice();
     const allCards = drawPile.slice();
     for (const player of players) {
       const hand = dealt.hands[player.id];
-      if (!hand || hand.length !== CARDS_PER_PLAYER) return fail("dealCards did not give every player 7 cards");
+      if (!hand || hand.length !== STARTING_CARDS) return failResult("dealCards did not give every player 7 cards");
       allCards.push(...hand);
     }
-    if (new Set(allCards.map((c) => c.id)).size !== allCards.length) return fail("Two cards have the same id");
+    if (new Set(allCards.map((c) => c.id)).size !== allCards.length) return failResult("Two cards have the same id");
 
     // Start on a number card, so no effect is needed before the first turn.
     const firstIndex = drawPile.findIndex((c) => c.type === "number");
-    if (firstIndex === -1) return fail("No number card to start with");
+    if (firstIndex === -1) return failResult("No number card to start with");
     const firstCard = drawPile.splice(firstIndex, 1)[0];
 
     const roomPath = "rooms/" + roomCode + "/";
@@ -370,7 +380,7 @@ async function startGame(roomCode) {
     });
     players.forEach((p) => {
       hands[p.id] = { cards: cardsById(dealt.hands[p.id]) };
-      updates[roomPath + "players/" + p.id + "/cardCount"] = CARDS_PER_PLAYER;
+      updates[roomPath + "players/" + p.id + "/cardCount"] = STARTING_CARDS;
       updates[roomPath + "players/" + p.id + "/hasCalledMuNo"] = false;
     });
     updates["privateHands/" + roomCode] = hands;
@@ -381,12 +391,13 @@ async function startGame(roomCode) {
       activeColor: firstCard.color,
       discardPile: [firstCard],
       drawPile: drawPile,
+      moveNumber: 0,
       updatedAt: firebase.database.ServerValue.TIMESTAMP
     };
     await db.ref("muno").update(updates); // all of it is saved, or none of it
-    return ok({ roomCode: roomCode });
+    return okResult({ roomCode: roomCode });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -394,7 +405,8 @@ async function startGame(roomCode) {
 
 const GAME_FIELDS = [
   "currentPlayerIndex", "direction", "activeColor", "discardPile",
-  "drawPile", "currentChallenge", "winner", "lastAction"
+  "drawPile", "currentChallenge", "winner", "lastAction",
+  "drawnCardId", "muNoWindow", "moveNumber"
 ];
 const READ_ONLY_FIELDS = ["roomCode", "createdAt", "updatedAt"];
 
@@ -409,7 +421,7 @@ const READ_ONLY_FIELDS = ["roomCode", "createdAt", "updatedAt"];
 // You may add cards to anyone, but only remove cards from your own hand.
 async function updateGameState(roomCode, updates, handChanges = {}) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     await signIn();
     const roomPath = "rooms/" + roomCode + "/";
@@ -429,7 +441,7 @@ async function updateGameState(roomCode, updates, handChanges = {}) {
       } else if (GAME_FIELDS.includes(field)) {
         changes[roomPath + "gameState/" + field] = value;
       } else {
-        return fail("Unknown game state field: " + field);
+        return failResult("Unknown game state field: " + field);
       }
     }
 
@@ -445,9 +457,9 @@ async function updateGameState(roomCode, updates, handChanges = {}) {
 
     changes[roomPath + "gameState/updatedAt"] = firebase.database.ServerValue.TIMESTAMP;
     await db.ref("muno").update(changes);
-    return ok({ roomCode: roomCode });
+    return okResult({ roomCode: roomCode });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -455,29 +467,29 @@ async function updateGameState(roomCode, updates, handChanges = {}) {
 // lose cards that another player gives you at the same moment.
 async function updatePlayerHand(roomCode, playerId, cards) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
-    if (playerId !== (await signIn())) return fail("Not authorised to access this hand");
+    if (playerId !== (await signIn())) return failResult("Not authorised to access this hand");
     await db.ref("muno").update({
       ["privateHands/" + roomCode + "/" + playerId + "/cards"]: cardsById(cards),
       ["rooms/" + roomCode + "/players/" + playerId + "/cardCount"]: cards.length
     });
-    return ok({ cardCount: cards.length });
+    return okResult({ cardCount: cards.length });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
 // Only needed if cardCount must be corrected by hand.
 async function updatePlayerCardCount(roomCode, playerId, cardCount) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     await signIn();
     await roomRef(roomCode).child("players/" + playerId + "/cardCount").set(cardCount);
-    return ok({ cardCount: cardCount });
+    return okResult({ cardCount: cardCount });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -485,14 +497,14 @@ async function updatePlayerCardCount(roomCode, playerId, cardCount) {
 // data = a function that stops listening.
 async function subscribeToPlayerHand(roomCode, callback) {
   roomCode = cleanRoomCode(roomCode);
-  if (!isRoomCode(roomCode)) return fail("Room not found");
+  if (!isRoomCode(roomCode)) return failResult("Room not found");
   try {
     const myId = await signIn();
     const ref = db.ref("muno/privateHands/" + roomCode + "/" + myId + "/cards");
-    const onChange = (snapshot) => callback(Object.values(snapshot.val() || {}));
+    const onChange = (snapshot) => callback(toCards(snapshot.val()));
     ref.on("value", onChange, (err) => console.error("MuNo hand sync stopped:", err.message));
-    return ok(() => ref.off("value", onChange));
+    return okResult(() => ref.off("value", onChange));
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }

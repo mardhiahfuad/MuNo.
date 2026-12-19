@@ -57,7 +57,7 @@ function isAnswerCorrect(question, answer) {
   return answer === question.correctAnswer;
 }
 
-// ---------- Challenges (these need js/firebase.js loaded first) ----------
+// ---------- Challenges (these need js/firebase.js and js/game.js) ----------
 //
 // How a challenge runs:
 //   pending  -> answered (or expired when time runs out) -> completed
@@ -90,22 +90,23 @@ function challengeRef() {
   return db.ref("muno/rooms/" + currentRoomCode + "/gameState/currentChallenge");
 }
 
-// Starts a challenge. Pass the move that played the card as updates and
+// Starts a challenge. playMyCard in js/multiplayer.js calls this for you.
+// Pass the move that played the card as updates and
 // handChanges (same as updateGameState), so both are saved together.
 // data = { challengeId }
 async function createChallenge(challengeType, challengerId, targetPlayerId, updates = {}, handChanges = {}) {
-  if (!currentRoomCode) return fail("Room not found");
+  if (!currentRoomCode) return failResult("Room not found");
   const roomCode = currentRoomCode;
   const current = await getGameState(roomCode);
   if (!current.success) return current;
   const game = current.data;
-  if (game.status !== "playing") return fail("The game is not running");
-  if (isChallengeActive(game)) return fail("Another challenge is still running");
-  if (challengerId === targetPlayerId) return fail("You must choose an opponent");
-  if (!game.players.some((p) => p.id === challengerId)) return fail("Player not found");
+  if (game.status !== "playing") return failResult("The game is not running");
+  if (isChallengeActive(game)) return failResult("Another challenge is still running");
+  if (challengerId === targetPlayerId) return failResult("You must choose an opponent");
+  if (!game.players.some((p) => p.id === challengerId)) return failResult("Player not found");
   const target = game.players.find((p) => p.id === targetPlayerId);
-  if (!target) return fail("Player not found");
-  if (!target.isConnected) return fail("That player is offline");
+  if (!target) return failResult("Player not found");
+  if (!target.isConnected) return failResult("That player is offline");
 
   const picked = await getRandomQuestion(challengeType);
   if (!picked.success) return picked;
@@ -126,17 +127,17 @@ async function createChallenge(challengeType, challengerId, targetPlayerId, upda
       isCorrect: null
     }
   }, handChanges);
-  return saved.success ? ok({ challengeId: challengeId }) : saved;
+  return saved.success ? okResult({ challengeId: challengeId }) : saved;
 }
 
 // Reads the running challenge and its question.
 async function loadChallenge(challengeId) {
-  if (!currentRoomCode) return fail("Room not found");
+  if (!currentRoomCode) return failResult("Room not found");
   const challenge = (await challengeRef().get()).val();
-  if (!challenge || challenge.id !== challengeId) return fail("Challenge has expired");
+  if (!challenge || challenge.id !== challengeId) return failResult("Challenge has expired");
   const found = await getQuestionById(challenge.questionId);
   if (!found.success) return found;
-  return ok({ challenge: challenge, question: found.data });
+  return okResult({ challenge: challenge, question: found.data });
 }
 
 // Checks one answer without saving anything. data = { isCorrect }
@@ -144,9 +145,9 @@ async function checkChallengeAnswer(challengeId, answer) {
   try {
     const loaded = await loadChallenge(challengeId);
     if (!loaded.success) return loaded;
-    return ok({ isCorrect: isAnswerCorrect(loaded.data.question, answer) });
+    return okResult({ isCorrect: isAnswerCorrect(loaded.data.question, answer) });
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -159,9 +160,9 @@ async function submitChallengeAnswer(challengeId, playerId, answer) {
     if (!loaded.success) return loaded;
     const question = loaded.data.question;
     if (!getAnswerers(loaded.data.challenge).includes(playerId)) {
-      return fail("This challenge is not for you");
+      return failResult("This challenge is not for you");
     }
-    if (!Number.isInteger(answer) || !question.options[answer]) return fail("Please choose an answer");
+    if (!Number.isInteger(answer) || !question.options[answer]) return failResult("Please choose an answer");
 
     let problem = null;
     // A transaction makes sure each player's first answer is the one that counts.
@@ -186,14 +187,14 @@ async function submitChallengeAnswer(challengeId, playerId, answer) {
       return challenge;
     }, undefined, false);
 
-    if (problem) return fail(problem);
+    if (problem) return failResult(problem);
     const challenge = result.snapshot.val();
-    if (!challenge) return fail("Challenge has expired");
-    if (challenge.status === "pending") return ok({ waitingForPartner: true });
+    if (!challenge) return failResult("Challenge has expired");
+    if (challenge.status === "pending") return okResult({ waitingForPartner: true });
     const finished = await finishChallenge(challengeId);
-    return finished.success ? ok({ waitingForPartner: false }) : finished;
+    return finished.success ? okResult({ waitingForPartner: false }) : finished;
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }
 
@@ -204,14 +205,14 @@ const finishing = {}; // stops this tab from finishing one challenge twice
 function finishChallenge(challengeId) {
   if (!finishing[challengeId]) {
     finishing[challengeId] = tryFinishChallenge(challengeId)
-      .catch((err) => fail(err))
+      .catch((err) => failResult(err))
       .finally(() => { delete finishing[challengeId]; });
   }
   return finishing[challengeId];
 }
 
 async function tryFinishChallenge(challengeId) {
-  if (!currentRoomCode) return fail("Room not found");
+  if (!currentRoomCode) return failResult("Room not found");
   const roomCode = currentRoomCode;
 
   // Out of time? Mark it as expired, which counts as a wrong answer.
@@ -229,9 +230,9 @@ async function tryFinishChallenge(challengeId) {
   if (!current.success) return current;
   const game = current.data;
   const challenge = game.currentChallenge;
-  if (!challenge || challenge.id !== challengeId) return fail("Challenge has expired");
-  if (challenge.status === "pending") return fail("Still waiting for an answer");
-  if (challenge.status === "completed") return ok({ isCorrect: challenge.isCorrect });
+  if (!challenge || challenge.id !== challengeId) return failResult("Challenge has expired");
+  if (challenge.status === "pending") return failResult("Still waiting for an answer");
+  if (challenge.status === "completed") return okResult({ isCorrect: challenge.isCorrect });
 
   // These are exact values, not "+2". If two browsers save at the same
   // moment they save the same thing, so the penalty is never doubled.
@@ -254,6 +255,17 @@ async function tryFinishChallenge(challengeId) {
       changes["privateHands/" + roomCode + "/" + target.id + "/cards/" + card.id] = card;
     });
   }
+  // Member 2's rules keep the turn on the challenger until the challenge ends.
+  changes[roomPath + "gameState/currentPlayerIndex"] = getNextPlayerIndex(game, 1);
+  changes[roomPath + "gameState/moveNumber"] = game.moveNumber + 1;
+  changes[roomPath + "gameState/lastAction"] = {
+    type: "challengeResult",
+    targetPlayerId: challenge.targetPlayerId,
+    challengeType: challenge.type,
+    isCorrect: challenge.isCorrect,
+    cardsGiven: penalty.length,
+    at: serverNow()
+  };
   changes[roomPath + "gameState/currentChallenge/status"] = "completed";
   changes[roomPath + "gameState/currentChallenge/penaltyCards"] = penalty.length;
   changes[roomPath + "gameState/updatedAt"] = firebase.database.ServerValue.TIMESTAMP;
@@ -262,9 +274,9 @@ async function tryFinishChallenge(challengeId) {
   } catch (err) {
     // Refused because another browser finished it first? Then all is well.
     const now = (await challengeRef().get()).val();
-    if (!now || now.id !== challengeId || now.status !== "completed") return fail(err);
+    if (!now || now.id !== challengeId || now.status !== "completed") return failResult(err);
   }
-  return ok({ isCorrect: challenge.isCorrect });
+  return okResult({ isCorrect: challenge.isCorrect });
 }
 
 // Started by createRoom and joinRoom. Every browser in the room watches the
@@ -347,8 +359,8 @@ async function subscribeToChallenges(roomCode, onChallenge, onResult) {
       }
     };
     ref.on("value", onChange, (err) => console.error("MuNo challenge sync stopped:", err.message));
-    return ok(() => ref.off("value", onChange));
+    return okResult(() => ref.off("value", onChange));
   } catch (err) {
-    return fail(err);
+    return failResult(err);
   }
 }

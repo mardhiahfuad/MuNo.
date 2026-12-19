@@ -33,7 +33,8 @@
             }
           },
           "gameState": {
-            ".write": "auth != null && data.parent().child('players').child(auth.uid).exists()"
+            ".write": "auth != null && data.parent().child('players').child(auth.uid).exists()",
+            "moveNumber": { ".validate": "newData.isNumber() && (newData.val() === 0 || newData.val() === data.val() + 1)" }
           },
           "$other": { ".validate": false }
         }
