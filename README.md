@@ -22,7 +22,13 @@ npm test
 npm run build
 ```
 
-`npm run build` creates the finished site in `dist/`. Upload that folder to a static host such as Netlify Drop (https://app.netlify.com/drop). Online play needs no server of our own.
+`npm run build` creates the finished site in `dist/`. To build and publish it to Firebase Hosting (needs the [Firebase CLI](https://firebase.google.com/docs/cli) and access to the project):
+
+```powershell
+firebase deploy --only hosting
+```
+
+The live game is at https://muno-card-game.web.app.
 
 If `database.rules.json` changes, paste it into Firebase under **Realtime Database > Rules** and click **Publish**.
 
@@ -47,5 +53,6 @@ If `database.rules.json` changes, paste it into Firebase under **Realtime Databa
 ## Good to know
 
 - Players can only read their own cards. The draw pile is in the shared room data, so the prototype is not cheat-proof.
-- The questions in `data/islamic-questions.json` need review by a knowledgeable person. `"reviewed": false` marks the ones not checked yet.
+- The team has reviewed the questions in `data/islamic-questions.json`. Give any new question `"reviewed": false` until it has been checked.
+- If a player leaves mid-game, their turns are skipped after about 10 seconds.
 - MuNo is a learning game. It is not a religious authority and does not give fatwas.

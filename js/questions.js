@@ -106,7 +106,10 @@ async function createChallenge(challengeType, challengerId, targetPlayerId, upda
   if (!game.players.some((p) => p.id === challengerId)) return failResult("Player not found");
   const target = game.players.find((p) => p.id === targetPlayerId);
   if (!target) return failResult("Player not found");
-  if (!target.isConnected) return failResult("That player is offline");
+  // With nobody else online, an offline player may still be challenged. They
+  // run out of time. Otherwise the challenger could be left unable to move.
+  const someoneOnline = game.players.some((p) => p.id !== challengerId && p.isConnected);
+  if (!target.isConnected && someoneOnline) return failResult("That player is offline");
 
   const picked = await getRandomQuestion(challengeType);
   if (!picked.success) return picked;

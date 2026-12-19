@@ -136,3 +136,59 @@ async function tryMove(rule, ticket) {
     : await updateGameState(roomCode, updates, handChanges);
   return saved.success ? okResult(ticket.data) : saved;
 }
+
+// ---------- Players who leave or lose their connection ----------
+
+// Time to come back (for example after a refresh) before a turn is skipped.
+const OFFLINE_GRACE_MS = 10000;
+const NOT_NEEDED = "Skip no longer needed";
+
+// Moves the turn on, but only if it is still stuck on the same player.
+function skipOfflinePlayer(playerId, moveNumber) {
+  return makeMove((game) => {
+    const current = game.players[game.currentPlayerIndex];
+    const stuck = game.status === "playing" && !game.currentChallenge &&
+      game.moveNumber === moveNumber && current.id === playerId && !current.isConnected;
+    if (!stuck) return failResult(NOT_NEEDED);
+    game.drawnCardId = null;
+    game.lastAction = { type: "skipOffline", playerId: playerId, at: serverNow() };
+    return nextTurn(game);
+  });
+}
+
+// Started by createRoom and joinRoom. Every browser watches, and they take
+// turns to act, so it still works when several players have left.
+function watchOfflineTurns(roomCode, myId) {
+  const ref = roomRef(roomCode);
+  const offlineSince = {};
+  let timer = null;
+  const onChange = (snapshot) => {
+    clearTimeout(timer);
+    if (!snapshot.exists()) return;
+    const game = toGameState(snapshot.val());
+    game.players.forEach((player) => {
+      if (player.isConnected) delete offlineSince[player.id];
+      else if (!offlineSince[player.id]) offlineSince[player.id] = Date.now();
+    });
+    const current = game.players[game.currentPlayerIndex];
+    if (game.status !== "playing" || isChallengeActive(game)) return;
+    if (!current || current.isConnected || current.id === myId) return;
+
+    // The first skip waits the full time. Later ones only take a moment.
+    const short = OFFLINE_GRACE_MS / 10;
+    const graceLeft = offlineSince[current.id] + OFFLINE_GRACE_MS - Date.now();
+    const myPlace = game.players.filter((p) => p.isConnected).findIndex((p) => p.id === myId);
+    const skip = async () => {
+      const result = await skipOfflinePlayer(current.id, game.moveNumber);
+      if (!result.success && result.error !== NOT_NEEDED && currentRoomCode === roomCode) {
+        timer = setTimeout(skip, short * 3);
+      }
+    };
+    timer = setTimeout(skip, Math.max(short, graceLeft) + Math.max(0, myPlace) * short);
+  };
+  ref.on("value", onChange, () => {});
+  return () => {
+    clearTimeout(timer);
+    ref.off("value", onChange);
+  };
+}

@@ -81,7 +81,7 @@ function ColourPicker({ card, onPick, onClose }) {
 function OpponentPicker({ card, players, onPick, onClose }) {
   return <Modal title={card.value + ' Challenge: choose an opponent'} onClose={onClose}>
     <p className="muted">{SPECIALS[card.value].rule}</p>
-    <div className="options">{players.map(p => <button type="button" className="option" key={p.id} disabled={!p.isConnected} onClick={() => onPick(p.id)}><span>{p.name.charAt(0).toUpperCase()}</span>{p.name} · {p.count} cards{!p.isConnected && ' (offline)'}</button>)}</div>
+    <div className="options">{players.map(p => <button type="button" className="option" key={p.id} disabled={!p.isConnected && players.some(other => other.isConnected)} onClick={() => onPick(p.id)}><span>{p.name.charAt(0).toUpperCase()}</span>{p.name} · {p.count} cards{!p.isConnected && ' (offline)'}</button>)}</div>
   </Modal>;
 }
 function Countdown({ challenge }) {
@@ -206,6 +206,7 @@ function Game({ room, busy, error, onAction, copyCode, copied, openRules }) {
   let hint = null;
   if (challenge) hint = challenge.canAnswer ? null : 'Waiting for the ' + challenge.type + ' Challenge answer…';
   else if (room.canPass) hint = 'You drew ' + cardName(hand.find(c => room.playableIds.includes(c.id)) || hand[0]) + '. Play it or keep it.';
+  else if (!yourTurn && room.players.some(p => p.id === room.turnId && !p.isConnected)) hint = turnName + ' is offline. Their turn will be skipped in a few seconds.';
   else if (room.canDraw) hint = 'No playable cards. Draw a card.';
 
   return <main className="game-layout">

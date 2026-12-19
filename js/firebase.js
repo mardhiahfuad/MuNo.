@@ -158,18 +158,31 @@ function startPresence(roomCode, playerId) {
   // Pages that load questions.js also keep challenge timers running.
   const stopWatching =
     typeof watchChallenges === "function" ? watchChallenges(roomCode, playerId) : null;
+  // multiplayer.js skips the turn of a player who has gone offline.
+  const stopSkipping =
+    typeof watchOfflineTurns === "function" ? watchOfflineTurns(roomCode, playerId) : null;
   const connectedRef = db.ref(".info/connected");
   const flagRef = roomRef(roomCode).child("players/" + playerId + "/isConnected");
+  let connected = false;
   const onChange = (snapshot) => {
-    if (snapshot.val() !== true) return;
+    connected = snapshot.val() === true;
+    if (!connected) return;
     flagRef.onDisconnect().set(false)
       .then(() => flagRef.set(true))
       .catch(() => {}); // the player has already left the room
   };
+  // After switching networks, the old connection can time out late and mark
+  // us offline while we are still here. If so, correct it.
+  const onFlag = (snapshot) => {
+    if (connected && snapshot.val() === false) flagRef.set(true).catch(() => {});
+  };
   connectedRef.on("value", onChange);
+  flagRef.on("value", onFlag, () => {});
   stopPresence = () => {
     connectedRef.off("value", onChange);
+    flagRef.off("value", onFlag);
     if (stopWatching) stopWatching();
+    if (stopSkipping) stopSkipping();
     stopPresence = null;
     currentRoomCode = null;
     return flagRef.onDisconnect().cancel();
@@ -228,6 +241,7 @@ async function joinRoom(roomCode, playerName) {
       // A transaction stops two people from taking the last seat together.
       const result = await roomRef(roomCode).child("players").transaction((players) => {
         if (!players) return players; // not downloaded yet, Firebase will retry
+        if (players[playerId]) return players; // already saved, then sent again
         if (Object.keys(players).length >= MAX_PLAYERS) return undefined; // cancel
         players[playerId] = newPlayer(playerId, name, false);
         return players;
@@ -244,7 +258,7 @@ async function joinRoom(roomCode, playerName) {
 
 // Leaves a room. In the lobby you are removed, and the next player becomes
 // host if needed. Mid-game you are only marked as disconnected, because
-// removing you would change everyone's turn order.
+// removing you would change everyone's turn order. Your turns are skipped.
 async function leaveRoom(roomCode, playerId) {
   roomCode = cleanRoomCode(roomCode);
   if (!isRoomCode(roomCode)) return failResult("Room not found");
@@ -273,14 +287,16 @@ async function tryLeaveRoom(roomCode, playerId) {
     if (others.length === 0) {
       updates["rooms/" + roomCode] = null; // last one out deletes the room
       updates["privateHands/" + roomCode] = null;
-    } else if (room.status === "playing") {
-      updates["rooms/" + roomCode + "/players/" + playerId + "/isConnected"] = false;
     } else {
-      updates["rooms/" + roomCode + "/players/" + playerId] = null;
+      const playing = room.status === "playing";
+      const myPath = "rooms/" + roomCode + "/players/" + playerId;
+      if (playing) updates[myPath + "/isConnected"] = false;
+      else updates[myPath] = null;
       if (room.hostId === playerId) {
         const nextHost = others.find((p) => p.isConnected) || others[0];
         updates["rooms/" + roomCode + "/hostId"] = nextHost.id;
         updates["rooms/" + roomCode + "/players/" + nextHost.id + "/isHost"] = true;
+        if (playing) updates[myPath + "/isHost"] = false;
       }
     }
     await db.ref("muno").update(updates);

@@ -22,19 +22,29 @@ async function until(check, what) {
 }
 
 // One browser tab.
-function openTab(server) {
+// fast shortens the waiting times, for tests where players go offline.
+const FAST = [
+  ["OFFLINE_GRACE_MS = 10000", "OFFLINE_GRACE_MS = 60"],
+  ["CHALLENGE_SECONDS = 15", "CHALLENGE_SECONDS = 0.02"],
+  ["ANSWER_GRACE_MS = 700", "ANSWER_GRACE_MS = 10"],
+  ["2000 + Math.random() * 1000", "10"]
+];
+const fastScripts = scripts.map((script) => FAST.reduce((text, [from, to]) => text.replace(from, to), script));
+for (const [from] of FAST) assert.ok(scripts.some((script) => script.includes(from)), "missing: " + from);
+
+function openTab(server, fast = false) {
   const tab = vm.createContext({
     firebase: server.client(), console, setTimeout, clearTimeout,
     fetch: async () => ({ ok: true, json: async () => JSON.parse(bankText) })
   });
-  scripts.forEach((script) => vm.runInContext(script, tab));
+  (fast ? fastScripts : scripts).forEach((script) => vm.runInContext(script, tab));
   tab.hand = [];
   tab.results = [];
   return tab;
 }
 
-async function startRoom(count, server = createServer()) {
-  const tabs = Array.from({ length: count }, () => openTab(server));
+async function startRoom(count, server = createServer(), fast = false) {
+  const tabs = Array.from({ length: count }, () => openTab(server, fast));
   const code = good(await tabs[0].createRoom("P0")).roomCode;
   for (let i = 1; i < count; i++) good(await tabs[i].joinRoom(code, "P" + i));
   good(await tabs[0].startGame(code));
@@ -164,4 +174,107 @@ test("a double click plays only one card", async () => {
   const results = await Promise.all([me.playMyCard(card.id), me.playMyCard(card.id)]);
   assert.deepEqual(results.map((r) => r.success), [true, false]);
   await room.sync();
+});
+
+// The players still online keep playing until someone wins.
+async function finishWith(room, online) {
+  const state = () => online[0].state;
+  for (let i = 0; state().status === "playing"; i++) {
+    assert.ok(i < 3000, "the game never ended");
+    const saved = room.server.data.muno.rooms[room.code].gameState.moveNumber;
+    await until(() => online.every((tab) => tab.state.moveNumber >= saved), "in sync");
+    const me = online.find((tab) => tab.id === state().players[state().currentPlayerIndex].id);
+    if (!me || me.isChallengeActive(me.state)) {
+      const stuckAt = state().moveNumber;
+      await until(() => state().moveNumber > stuckAt, "the game to move on");
+      continue;
+    }
+    const ids = me.getPlayableCardIds(me.state, me.hand);
+    // Very rarely the offline players end up holding nearly every card, so
+    // there is nothing left to play or draw. Nobody can win that game.
+    const nothingLeft = !me.state.drawPile.length && me.state.discardPile.length === 1;
+    if (nothingLeft && online.every((tab) => !tab.getPlayableCardIds(tab.state, tab.hand, tab.id).length)) break;
+    const target = me.state.players.find((p) => p.id !== me.id && p.isConnected)
+      || me.state.players.find((p) => p.id !== me.id);
+    if (ids.length) good(await me.playMyCard(ids[0], { chosenColor: "green", targetPlayerId: target.id }));
+    else good(await me.drawMyCard());
+  }
+  const game = toCounts(room);
+  assert.equal(game.total, 124);
+  assert.equal(game.unique, 124);
+}
+function toCounts(room) {
+  const { rooms, privateHands } = room.server.data.muno;
+  const game = rooms[room.code].gameState;
+  const hands = Object.values(privateHands[room.code]).flatMap((hand) => Object.values(hand.cards || {}));
+  const ids = [...hands, ...Object.values(game.drawPile || {}), ...Object.values(game.discardPile)].map((c) => c.id);
+  return { total: ids.length, unique: new Set(ids).size };
+}
+
+test("a player leaving on their turn is skipped once and the game goes on", async () => {
+  for (const count of [3, 4]) {
+    const room = await startRoom(count, createServer(), true);
+    const leaver = room.current();
+    const online = room.tabs.filter((tab) => tab !== leaver);
+    const before = copy(online[0].state);
+    good(await leaver.leaveRoom(room.code, leaver.id));
+    await until(() => online.every((tab) => tab.state.moveNumber === before.moveNumber + 1), "the skip");
+    assert.equal(online[0].state.currentPlayerIndex, (before.currentPlayerIndex + 1) % count);
+    assert.equal(online[0].state.lastAction.type, "skipOffline");
+    // Wait past every browser's turn to act: nobody may skip a second time.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(online[0].state.moveNumber, before.moveNumber + 1);
+    await finishWith(room, online);
+  }
+});
+
+test("the last player online can still finish the game", async () => {
+  for (let i = 0; i < 6; i++) {
+    const room = await startRoom(2, createServer(), true);
+    good(await room.tabs[1].leaveRoom(room.code, room.tabs[1].id));
+    await finishWith(room, [room.tabs[0]]);
+  }
+});
+
+test("a player who comes back in time keeps their turn", async () => {
+  const room = await startRoom(2, createServer(), true);
+  const me = room.current();
+  const other = room.tabs.find((tab) => tab !== me);
+  const before = other.state.moveNumber;
+  good(await me.leaveRoom(room.code, me.id));
+  good(await me.joinRoom(room.code, ""));
+  await until(() => other.state.players.every((p) => p.isConnected), "back online");
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(other.state.moveNumber, before);
+  assert.equal(room.current().id, me.id);
+});
+
+test("if the host leaves mid-game, another player can start the next round", async () => {
+  const room = await startRoom(3, createServer(), true);
+  const [host, ...online] = room.tabs;
+  good(await host.leaveRoom(room.code, host.id));
+  await until(() => online[0].state.players.filter((p) => p.isHost).length === 1 && !online[0].state.players[0].isHost, "new host");
+  const newHost = online.find((tab) => tab.state.players.find((p) => p.id === tab.id).isHost);
+  await finishWith(room, online);
+  good(await newHost.startGame(room.code));
+  await until(() => online.every((tab) => tab.state.status === "playing" && tab.state.players.length === 2), "next round");
+});
+
+test("a late 'offline' mark is corrected while the player is still here", async () => {
+  const room = await startRoom(2);
+  const [a, b] = room.tabs;
+  room.server.data.muno.rooms[room.code].players[a.id].isConnected = false;
+  for (const listener of room.server.listeners) listener.check();
+  await until(() => room.server.data.muno.rooms[room.code].players[a.id].isConnected, "correction");
+  await until(() => b.state.players.every((p) => p.isConnected), "seen by the other player");
+});
+
+test("the last seat can be taken even if the join is sent twice", async () => {
+  const server = createServer();
+  const tabs = Array.from({ length: 5 }, () => openTab(server));
+  const code = good(await tabs[0].createRoom("P0")).roomCode;
+  server.resend = () => true;
+  for (const i of [1, 2, 3]) good(await tabs[i].joinRoom(code, "P" + i));
+  assert.equal((await tabs[4].joinRoom(code, "P4")).error, "Room is full");
+  assert.equal(Object.keys(server.data.muno.rooms[code].players).length, 4);
 });

@@ -19,6 +19,7 @@ function describe(state, myId) {
     case 'draw': return who + ' drew a card.';
     case 'challenge': return who + ' played ' + action.challengeType + ' Challenge on ' + target + '.';
     case 'challengeResult': return action.isCorrect ? action.challengeType + ' Challenge passed. No penalty!' : action.challengeType + ' Challenge not passed. ' + target + ' drew ' + cards(action.cardsGiven) + '.';
+    case 'skipOffline': return who + (who === 'You' ? ' were' : ' was') + ' offline, so the turn was skipped.';
     case 'muno': return who + ' called MuNo!';
     case 'muNoPenalty': return who + ' caught ' + target + ' forgetting MuNo! ' + target + ' drew ' + cards(action.cardsGiven) + '.';
     default: return '';
