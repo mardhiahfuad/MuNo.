@@ -1,3 +1,5 @@
+> **Out of date:** the app now talks to Firebase directly, so this REST backend is not needed. See README.md.
+
 # MuNo — Member 2 & Member 3 integration handoff
 
 ## Responsibility boundary

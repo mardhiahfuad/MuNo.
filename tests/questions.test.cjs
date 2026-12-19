@@ -1,4 +1,4 @@
-// Run from the project folder: node --test
+// Run from the project folder: npm test
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

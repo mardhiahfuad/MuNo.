@@ -1,10 +1,6 @@
 // MuNo - Firebase connection and rooms (owner: Member 3)
 //
-// Every page that goes online needs these tags, in this order:
-//   <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js"></script>
-//   <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js"></script>
-//   <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-database-compat.js"></script>
-//   <script src="js/firebase.js"></script>
+// index.html loads the Firebase scripts first, then this file.
 //
 // Functions return { success, data, error } as agreed by the team.
 
@@ -119,7 +115,7 @@ function newPlayer(id, name, isHost) {
 // Firebase stores players as an object and drops empty lists and nulls.
 // This turns a stored room back into the gameState the team agreed on.
 // Extra fields: drawnCardId and muNoWindow belong to Member 2's rules, and
-// moveNumber goes up by one with every move (see js/multiplayer.js).
+// moveNumber and recentMoves keep saves safe (see js/multiplayer.js).
 function toCards(stored) {
   // Firebase drops color: null from Wild cards, so put it back.
   return Object.values(stored || {}).map((card) => ({ color: null, ...card }));
@@ -145,6 +141,7 @@ function toGameState(room) {
     drawnCardId: game.drawnCardId || null,
     muNoWindow: game.muNoWindow || null,
     moveNumber: game.moveNumber || 0,
+    recentMoves: Object.values(game.recentMoves || {}),
     createdAt: room.createdAt,
     updatedAt: game.updatedAt || room.createdAt
   };
@@ -196,6 +193,11 @@ async function createRoom(playerName) {
         hostId: playerId,
         createdAt: firebase.database.ServerValue.TIMESTAMP,
         players: { [playerId]: newPlayer(playerId, name, true) }
+      }).catch(async (err) => {
+        // After a dropped connection, Firebase may send this twice and refuse
+        // the second one. If the room is ours, the first one worked.
+        const room = (await roomRef(roomCode).get()).val();
+        if (!room || room.hostId !== playerId) throw err;
       });
       startPresence(roomCode, playerId);
       return okResult({ roomCode: roomCode, playerId: playerId });
@@ -251,6 +253,8 @@ async function leaveRoom(roomCode, playerId) {
   let result;
   for (let attempt = 0; attempt < 3; attempt++) {
     result = await tryLeaveRoom(roomCode, playerId);
+    // Already gone on a retry? Then the first try worked after all.
+    if (attempt > 0 && /^(Room|Player) not found$/.test(result.error)) return okResult({ roomCode: roomCode });
     if (result.success || !/permission.denied/i.test(result.error)) break;
   }
   return result;
@@ -406,7 +410,7 @@ async function startGame(roomCode) {
 const GAME_FIELDS = [
   "currentPlayerIndex", "direction", "activeColor", "discardPile",
   "drawPile", "currentChallenge", "winner", "lastAction",
-  "drawnCardId", "muNoWindow", "moveNumber"
+  "drawnCardId", "muNoWindow", "moveNumber", "recentMoves"
 ];
 const READ_ONLY_FIELDS = ["roomCode", "createdAt", "updatedAt"];
 

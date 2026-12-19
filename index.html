@@ -9,6 +9,15 @@
 </head>
 <body>
   <div id="root"></div>
+  <!-- Firebase, then our shared game files. The order matters. -->
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/13.5.1/firebase-database-compat.js"></script>
+  <script src="./js/firebase.js"></script>
+  <script src="./js/questions.js"></script>
+  <script src="./js/cards.js"></script>
+  <script src="./js/game.js"></script>
+  <script src="./js/multiplayer.js"></script>
   <script type="module" src="/src/main.jsx"></script>
 </body>
 </html>

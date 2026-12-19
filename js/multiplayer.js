@@ -10,8 +10,7 @@
 //   catchForgottenMuNo(playerId)
 //   getPlayableCardIds(gameState, myCards)
 //
-// Load the scripts in this order, after the three Firebase scripts:
-//   firebase.js, questions.js, cards.js, game.js, multiplayer.js, then ui.js
+// index.html loads the scripts in the right order. src/online.js calls these.
 
 // Wild cards need chosenColor. Challenge cards need targetPlayerId.
 // data = { card, won }
@@ -37,9 +36,9 @@ function catchForgottenMuNo(targetPlayerId) {
 }
 
 // Ids of the cards you may play right now. Empty when it is not your turn.
-function getPlayableCardIds(gameState, myCards) {
+function getPlayableCardIds(gameState, myCards, playerId = getMyPlayerId()) {
   const game = withoutFinishedChallenge(gameState);
-  if (!checkTurn(game, getMyPlayerId()).success) return [];
+  if (!checkTurn(game, playerId).success) return [];
   return myCards
     .filter((card) => !game.drawnCardId || game.drawnCardId === card.id)
     .filter((card) => canPlayCard(game, myCards, card))
@@ -60,10 +59,11 @@ let lastMove = Promise.resolve();
 function makeMove(rule) {
   const move = lastMove.then(async () => {
     let result;
+    const ticket = { id: Math.random().toString(36).slice(2), data: null };
     // Every save raises moveNumber by one. If someone else moved first,
     // Firebase refuses ours, and we try again with the new game state.
     for (let attempt = 0; attempt < 4; attempt++) {
-      result = await tryMove(rule).catch((err) => failResult(err));
+      result = await tryMove(rule, ticket).catch((err) => failResult(err));
       if (result.success || !/permission.denied/i.test(result.error)) break;
     }
     return result;
@@ -72,12 +72,16 @@ function makeMove(rule) {
   return move;
 }
 
-async function tryMove(rule) {
+// ticket marks this move. After a dropped connection, Firebase may send a
+// saved move again and refuse the copy. Finding our ticket in recentMoves
+// tells us the move was saved, so we must not play it twice.
+async function tryMove(rule, ticket) {
   if (!currentRoomCode) return failResult("Room not found");
   const roomCode = currentRoomCode;
   const myId = await signIn();
   const current = await getGameState(roomCode);
   if (!current.success) return current;
+  if (current.data.recentMoves.includes(ticket.id)) return okResult(ticket.data);
   const before = withoutFinishedChallenge(current.data);
   const stored = await db.ref("muno/privateHands/" + roomCode + "/" + myId + "/cards").get();
   const myCards = toCards(stored.val());
@@ -109,10 +113,13 @@ async function tryMove(rule) {
   });
 
   // Save only what changed.
-  const updates = { moveNumber: before.moveNumber + 1 };
+  const updates = {
+    moveNumber: before.moveNumber + 1,
+    recentMoves: [...before.recentMoves, ticket.id].slice(-8)
+  };
   const changed = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
   for (const field of ["status", ...GAME_FIELDS]) {
-    if (field === "moveNumber" || field === "currentChallenge") continue;
+    if (["moveNumber", "recentMoves", "currentChallenge"].includes(field)) continue;
     if (changed(before[field], game[field])) updates[field] = game[field];
   }
   const changedPlayers = game.players.filter(
@@ -120,12 +127,12 @@ async function tryMove(rule) {
   );
   if (changedPlayers.length) updates.players = changedPlayers;
 
+  const { card = null, playable = false, won = false, cardsGiven = 0 } = result.data || {};
+  ticket.data = { card: card, playable: playable, won: won, cardsGiven: cardsGiven };
+
   const startedChallenge = !before.currentChallenge && game.currentChallenge;
   const saved = startedChallenge
     ? await createChallenge(startedChallenge.type, myId, startedChallenge.targetPlayerId, updates, handChanges)
     : await updateGameState(roomCode, updates, handChanges);
-  if (!saved.success) return saved;
-
-  const { card = null, playable = false, won = false, cardsGiven = 0 } = result.data || {};
-  return okResult({ card: card, playable: playable, won: won, cardsGiven: cardsGiven });
+  return saved.success ? okResult(ticket.data) : saved;
 }

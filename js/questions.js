@@ -165,12 +165,18 @@ async function submitChallengeAnswer(challengeId, playerId, answer) {
     if (!Number.isInteger(answer) || !question.options[answer]) return failResult("Please choose an answer");
 
     let problem = null;
+    let alreadySaved = false; // true if a dropped connection sent it twice
     // A transaction makes sure each player's first answer is the one that counts.
     const result = await challengeRef().transaction((challenge) => {
       problem = null;
+      alreadySaved = false;
       if (!challenge) return challenge; // not downloaded yet, Firebase will retry
       const endsAt = challenge.startedAt + challenge.timeLimit * 1000 + ANSWER_GRACE_MS;
       const answers = challenge.answers || {};
+      if (challenge.id === challengeId && answers[playerId] === answer) {
+        alreadySaved = true;
+        return undefined;
+      }
       if (challenge.id !== challengeId || serverNow() > endsAt) problem = "Challenge has expired";
       else if (answers[playerId] !== undefined) problem = "You have already answered";
       else if (challenge.status !== "pending") problem = "Challenge has expired";
@@ -188,7 +194,7 @@ async function submitChallengeAnswer(challengeId, playerId, answer) {
     }, undefined, false);
 
     if (problem) return failResult(problem);
-    const challenge = result.snapshot.val();
+    const challenge = alreadySaved ? (await challengeRef().get()).val() : result.snapshot.val();
     if (!challenge) return failResult("Challenge has expired");
     if (challenge.status === "pending") return okResult({ waitingForPartner: true });
     const finished = await finishChallenge(challengeId);
